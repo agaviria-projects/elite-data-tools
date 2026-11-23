@@ -1251,6 +1251,84 @@ print(
 )
 
 # ============================================================
+# HOJA UNIFICADA: MO-SUMINISTROS DUPLICADAS
+# Repeticiones de registros, no cantidad > 1 en una unica fila.
+# Se evalua el codigo exacto por pedido y subzona; SUM no se
+# duplica si suminis e item_res traen el mismo codigo.
+# ============================================================
+def validar_suministros_duplicados(df_export_in):
+    columnas = [
+        "pedido", "subzona", "actividad", "codigo", "veces",
+        "tipo_registro", "tipo_alerta", "detalle",
+    ]
+    requeridas = {"pedido", "subz", "actividad", "tipo", "item_res"}
+    if not requeridas.issubset(df_export_in.columns):
+        faltantes = sorted(requeridas - set(df_export_in.columns))
+        print(f"⚠️ No se pudieron revisar suministros duplicados: {faltantes}")
+        return pd.DataFrame(columns=columnas)
+
+    sum_filtrado = df_export_in.loc[
+        df_export_in["tipo"].fillna("").astype(str).str.strip().str.upper().eq("SUM")
+    ].copy()
+    for campo in ("pedido", "subz", "actividad", "item_res"):
+        sum_filtrado[campo] = sum_filtrado[campo].fillna("").astype(str).str.strip().str.upper()
+    sum_filtrado["codigo"] = sum_filtrado["item_res"]
+    if "suminis" in sum_filtrado.columns:
+        principal = sum_filtrado["suminis"].fillna("").astype(str).str.strip().str.upper()
+        sum_filtrado["codigo"] = principal.where(principal.ne(""), sum_filtrado["codigo"])
+
+    sum_filtrado = sum_filtrado.loc[
+        sum_filtrado["pedido"].ne("") & sum_filtrado["codigo"].ne("")
+    ]
+    if sum_filtrado.empty:
+        return pd.DataFrame(columns=columnas)
+
+    # Por pedido: un mismo codigo en distintas actividades tambien se detecta.
+    # La subzona se mantiene como en el control existente de MO.
+    duplicados = (
+        sum_filtrado.groupby(["pedido", "subz", "codigo"], as_index=False)
+        .agg(
+            veces=("codigo", "size"),
+            actividad=("actividad", lambda x: ", ".join(sorted(set(x) - {""}))),
+        )
+    )
+    duplicados = duplicados.loc[duplicados["veces"].gt(1)].copy()
+    duplicados = duplicados.rename(columns={"subz": "subzona"})
+    duplicados["tipo_registro"] = "SUMINISTRO"
+    duplicados["tipo_alerta"] = "SUMINISTRO_DUPLICADO"
+    duplicados["detalle"] = duplicados.apply(
+        lambda r: f"El suministro {r['codigo']} aparece {r['veces']} veces "
+                  f"en el pedido {r['pedido']} (subzona {r['subzona']}). Revisar registros repetidos.",
+        axis=1,
+    )
+    return duplicados[columnas].sort_values(
+        ["subzona", "pedido", "codigo"], kind="stable"
+    ).reset_index(drop=True)
+
+
+df_suministros_duplicados = validar_suministros_duplicados(df_export)
+
+# Mantener los casos originales de mano de obra junto a los suministros.
+df_mo_dup_unificada = df_mo_duplicadas.rename(columns={"mano_obra": "codigo"}).copy()
+df_mo_dup_unificada["actividad"] = ""
+df_mo_dup_unificada["tipo_registro"] = "MANO DE OBRA"
+df_mo_dup_unificada["tipo_alerta"] = "MO_DUPLICADA"
+df_mo_dup_unificada["detalle"] = df_mo_dup_unificada.apply(
+    lambda r: f"La mano de obra {r['codigo']} aparece {r['veces']} veces "
+              f"en el pedido {r['pedido']} (subzona {r['subzona']}). Revisar.",
+    axis=1,
+)
+columnas_duplicadas = [
+    "pedido", "subzona", "actividad", "codigo", "veces",
+    "tipo_registro", "tipo_alerta", "detalle",
+]
+df_mo_suministros_duplicadas = pd.concat(
+    [df_mo_dup_unificada[columnas_duplicadas], df_suministros_duplicados],
+    ignore_index=True,
+).sort_values(["subzona", "pedido", "tipo_registro", "codigo"], kind="stable").reset_index(drop=True)
+print(f"🚨 Suministros duplicados encontrados: {len(df_suministros_duplicados)}")
+
+# ============================================================
 # HOJA NUEVA: MATERIALES_CANTIDAD
 # Detecta materiales SUM con cantidad > 1 y controla los suministros
 # cuya cantidad total debe ser exactamente 1.
@@ -3386,6 +3464,7 @@ def validar_reglas_actividades(df_export_in):
             suministros_inversa = set(filas_sum_inversa["suminis"]) | set(
                 filas_sum_inversa["item_res"]
             )
+            
             filas_con_inversa = grupo.loc[grupo["tipo"].eq("CON")]
             manos_obra_inversa = set(filas_con_inversa["item_cont"])
             reglas_inversas_aejdo = {
@@ -4455,9 +4534,9 @@ with pd.ExcelWriter(
         index=False
     )
 
-    df_mo_duplicadas.to_excel(
+    df_mo_suministros_duplicadas.to_excel(
         writer,
-        sheet_name="MO_DUPLICADAS",
+        sheet_name="MO-SUMINISTROS DUPLICADAS",
         index=False
     )
 
@@ -4514,8 +4593,8 @@ with pd.ExcelWriter(
 
 wb = load_workbook(archivo)
 
-if "MO_DUPLICADAS" in wb.sheetnames:
-    wb["MO_DUPLICADAS"].sheet_properties.tabColor = "C00000"
+if "MO-SUMINISTROS DUPLICADAS" in wb.sheetnames:
+    wb["MO-SUMINISTROS DUPLICADAS"].sheet_properties.tabColor = "C00000"
 
 if "ALERTA_CANTIDADES" in wb.sheetnames:
     wb["ALERTA_CANTIDADES"].sheet_properties.tabColor = "FFC000"
@@ -4680,12 +4759,12 @@ for row in ws.iter_rows(min_row=2):
     row[4].alignment = Alignment(wrap_text=True)
     row[5].alignment = Alignment(wrap_text=True)
 # ============================================================
-# FORMATO HOJA MO_DUPLICADAS
+# FORMATO HOJA MO-SUMINISTROS DUPLICADAS
 # ============================================================
 
-if "MO_DUPLICADAS" in wb.sheetnames:
+if "MO-SUMINISTROS DUPLICADAS" in wb.sheetnames:
 
-    ws_dup = wb["MO_DUPLICADAS"]
+    ws_dup = wb["MO-SUMINISTROS DUPLICADAS"]
 
     # Congelar encabezado
     ws_dup.freeze_panes = "A2"
@@ -5959,15 +6038,17 @@ if "GUIA_REGLAS" in wb.sheetnames:
     )
 
     # 3. Mano de obra duplicada
-    agregar_seccion_guia("3. Mano de Obra duplicada")
+    agregar_seccion_guia("3. Mano de Obra y suministros duplicados")
     agregar_texto_guia(
-        "La hoja MO_DUPLICADAS presenta de forma más clara las manos de obra que "
-        "aparecen más de una vez para un mismo pedido y subzona. Aunque la novedad "
-        "también aparece en VALIDACION, aquí se consulta el pedido, la mano de obra "
-        "y la cantidad de veces que está repetida."
+        "La hoja MO-SUMINISTROS DUPLICADAS reúne dos controles independientes: "
+        "manos de obra (tipo CON) y suministros (tipo SUM) repetidos para un mismo "
+        "pedido y subzona. La columna tipo_registro permite diferenciarlos."
     )
     agregar_texto_guia(
-        "Regla: una misma mano de obra no debe aparecer dos o más veces para un solo pedido.",
+        "Se detectan dos o más filas con el mismo código, aunque estén en distintas "
+        "actividades del pedido. No se confunde un registro con cantidad mayor a 1 "
+        "con un suministro registrado dos veces; las cantidades se evalúan en "
+        "ALERTA_CANTIDADES.",
         negrita=True,
     )
 
