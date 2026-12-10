@@ -259,14 +259,91 @@ def consolidar_actas():
 
             numero_acta = extraer_numero_acta(carpeta_acta) if carpeta_acta else None
 
+            # =========================================================
+            # SI NO EXISTE CARPETA ACTA, OBTENER ACTA DESDE EL ARCHIVO
+            # Ejemplo:
+            # Acta Definitiva con reajustes 2026 No. 12 CW352017-OR.xlsx
+            # =========================================================
+
+            if numero_acta is None:
+
+                match_acta_archivo = re.search(
+                    r"\bNO\.?\s*(\d+)\b",
+                    archivo.stem,
+                    flags=re.IGNORECASE
+                )
+
+                if match_acta_archivo:
+                    numero_acta = int(
+                        match_acta_archivo.group(1)
+                    )
+
+                    print(
+                        f"✅ ACTA detectada desde nombre del archivo: "
+                        f"{numero_acta}"
+                    )
+
             # Zona proveniente de la estructura de carpetas
             zona = archivo.parent.name.upper().strip()
 
             print(f"Procesando: ACTA {numero_acta} | {zona} | {archivo.name}")
 
+            # =========================================================
+            # LOCALIZAR HOJA "EXTRACCIÓN ACTA" DE FORMA ROBUSTA
+            #
+            # Permite detectar la hoja aunque el nombre tenga:
+            # - espacios al inicio o al final
+            # - espacios no separables (NBSP)
+            # - diferencias de mayúsculas/minúsculas
+            #
+            # NO modifica ninguna regla de negocio.
+            # =========================================================
+
+            excel_file = pd.ExcelFile(archivo)
+
+            def normalizar_nombre_hoja(nombre):
+                return (
+                    str(nombre)
+                    .replace("\xa0", " ")
+                    .strip()
+                    .lower()
+                )
+
+            hoja_objetivo_norm = normalizar_nombre_hoja(
+                HOJA_OBJETIVO
+            )
+
+            hoja_encontrada = None
+
+            for hoja in excel_file.sheet_names:
+
+                if normalizar_nombre_hoja(hoja) == hoja_objetivo_norm:
+                    hoja_encontrada = hoja
+                    break
+
+            if hoja_encontrada is None:
+
+                print(
+                    f"❌ No se encontró la hoja '{HOJA_OBJETIVO}'"
+                )
+
+                print(
+                    "📋 Hojas encontradas:",
+                    excel_file.sheet_names
+                )
+
+                raise ValueError(
+                    f"No existe la hoja '{HOJA_OBJETIVO}' "
+                    f"en {archivo.name}"
+                )
+
+            print(
+                f"✅ Hoja encontrada: '{hoja_encontrada}'"
+            )
+
             df = pd.read_excel(
-                archivo,
-                sheet_name=HOJA_OBJETIVO,
+                excel_file,
+                sheet_name=hoja_encontrada,
                 dtype={
                     "pagina": str,
                     "Pagina": str,
@@ -515,6 +592,7 @@ def consolidar_actas():
                     "ALEGN": "LEGALIZACIÓN",
                     "LEGME": "LEGALIZACIÓN",
                     "VITEC": "MOVILIDAD ELÉCTRICA",
+                    "ARECA": "MOVILIDAD ELÉCTRICA",
                     "ACREV": "PUNTOS DE CONEXIÓN",
                     "ACRED": "MOVIMIENTO DE REDES",
                     "AMRTR": "MOVIMIENTO DE REDES",
@@ -549,7 +627,7 @@ def consolidar_actas():
             df.loc[condicion_aordi, "agrupado_por_actividad"] = ""
             df.loc[condicion_aordi, "agrupado_actividad_region"] = ""
 
-            # AORDI + E04U / E06U / E07U / E04R / E06R / E07R
+            # AORDI + códigos E03U, E04U/R, E06U/R, E07U/R y E08U/R
             condicion_tecnicos_gps = (
                 condicion_aordi
                 &
@@ -561,7 +639,8 @@ def consolidar_actas():
                     "E08U",
                     "E04R",
                     "E06R",
-                    "E07R"
+                    "E07R",
+                    "E08R"
                 ]))
             )
 
@@ -1114,10 +1193,11 @@ def consolidar_actas():
 
             # DIPRE / DSPRE / REEQU -> PREPAGO
             condicion_prepago = actividad_norm.isin(["DIPRE", "DSPRE", "REEQU"])
-
+            
             df.loc[condicion_prepago, "agrupado_por_actividad"] = "PREPAGO"
             df.loc[condicion_prepago, "agrupado_actividad_region"] = "NO APLICA"
 
+           
 
             # DIPRE / DSPRE en regiones -> HV-PREPAGO
             condicion_hv_prepago_prepago = (
@@ -1398,7 +1478,37 @@ def consolidar_actas():
                 condicion_agpe_final,
                 "agrupado_actividad_region"
             ] = "NO APLICA"
+           
+            # AORDI CON ITEMS ASOCIADOS A PREPAGO
+            condicion_items_prepago = (
+                actividad_norm.eq("AORDI")
+                & item_cont_norm.isin([
+                    "I01R",
+                    "A22R",
+                    "A32R"
+                ])
+            )
 
+            claves_prepago = set(
+                clave_pedido_zona[condicion_items_prepago]
+            )
+
+            condicion_aordi_prepago = (
+                actividad_norm.eq("AORDI")
+                & clave_pedido_zona.isin(claves_prepago)
+                & df["agrupado_por_actividad"].eq("NO APLICA")
+            )
+
+            df.loc[
+                condicion_aordi_prepago,
+                "agrupado_por_actividad"
+            ] = "PREPAGO"
+
+            df.loc[
+                condicion_aordi_prepago,
+                "agrupado_actividad_region"
+            ] = "NO APLICA"
+            
             registros.append(df)
 
         
@@ -1798,15 +1908,86 @@ def consolidar_actas():
                 pd.to_numeric(df_final.loc[mascara, col])
                 .round(2)
             )
+    # =====================================================
+    # NORMALIZACIÓN DE FECHA_ESTADO PARA EXPORTACIÓN
+    # =====================================================
 
+    df_exportar = df_final.copy()
+
+    if "fecha_estado" in df_exportar.columns:
+
+        fechas = df_exportar["fecha_estado"].astype(
+            "string"
+        ).str.strip()
+
+        # Identificar fechas seriales de Excel
+        seriales = pd.to_numeric(
+            fechas.str.replace(",", ".", regex=False),
+            errors="coerce"
+        )
+
+        mascara_serial = seriales.between(20000, 80000).fillna(False)
+
+        # Identificar fechas en formato ISO
+        mascara_iso = fechas.str.match(
+            r"^\d{4}-\d{2}-\d{2}",
+            na=False
+        ) & ~mascara_serial
+
+        # Convertir fechas en formato colombiano
+        fechas_convertidas = pd.to_datetime(
+            fechas.where(~mascara_serial & ~mascara_iso),
+            format="mixed",
+            dayfirst=True,
+            errors="coerce"
+        )
+
+        # Convertir fechas ISO sin invertir dia y mes
+        fechas_convertidas.loc[mascara_iso] = pd.to_datetime(
+            fechas.loc[mascara_iso],
+            format="ISO8601",
+            errors="coerce"
+        )
+
+        # Convertir fechas seriales de Excel
+        fechas_convertidas.loc[mascara_serial] = (
+            pd.to_datetime(
+                seriales.loc[mascara_serial],
+                unit="D",
+                origin="1899-12-30",
+                errors="coerce"
+            ).dt.normalize().astype(fechas_convertidas.dtype)
+        )
+
+        # Validar fechas que no pudieron convertirse
+        invalidas = (
+            fechas.notna()
+            & fechas.ne("")
+            & fechas_convertidas.isna()
+        )
+
+        if invalidas.any():
+            raise ValueError(
+                f"Fechas inválidas: {invalidas.sum()}. "
+                "Revisar columna fecha_estado."
+            )
+
+        # Eliminar la hora únicamente en la exportación
+        df_exportar["fecha_estado"] = (
+            fechas_convertidas.dt.normalize()
+        )
+
+        print("FECHA_ESTADO normalizada correctamente.")
 
     with pd.ExcelWriter(
         ARCHIVO_SALIDA,
-        engine="xlsxwriter"
+        engine="xlsxwriter",
+        date_format="dd/mm/yyyy",
+        datetime_format="dd/mm/yyyy"
     )as writer:
 
         # Hoja principal detallada
-        df_final.to_excel(
+        df_exportar.to_excel(
             writer,
             index=False,
             sheet_name="ACTAS_UNIFICADAS"
