@@ -43,6 +43,48 @@ _hilo = None
 _guardia = threading.Lock()
 _publicar = lambda mensaje: None
 
+# Solo contiene carpetas temporales creadas por este proceso.
+_temporales_comprobantes = set()
+
+
+def limpiar_temporales_comprobantes():
+    """Reintenta la limpieza si Outlook aún mantiene bloqueada una copia."""
+    for temporal in tuple(_temporales_comprobantes):
+        try:
+            shutil.rmtree(temporal)
+        except FileNotFoundError:
+            _temporales_comprobantes.discard(temporal)
+        except OSError:
+            # No confundir un bloqueo de limpieza con un fallo de lectura.
+            # Se conserva la ruta exacta para reintentar en el siguiente ciclo.
+            continue
+        else:
+            _temporales_comprobantes.discard(temporal)
+
+
+class _PropiedadesComprobante:
+    def __init__(self, valores):
+        self.valores = valores
+
+    def GetProperty(self, nombre):
+        return self.valores.get(nombre)
+
+
+class _CopiaComprobante:
+    """Datos en memoria; nunca conserva referencias COM al archivo temporal."""
+    def __init__(self, mensaje, outlook):
+        self.MessageClass = str(mensaje.MessageClass or '')
+        self.Subject = str(mensaje.Subject or '')
+        self.SenderEmailAddress = smtp_comprobante(mensaje, outlook) or ''
+        tags = (
+            '0x1046001F', '0x1046001E', '0x1042001F', '0x1042001E',
+            '0x00310102', '0x0049001F', '0x0049001E',
+            '0x5D01001F', '0x5D01001E', '0x0C1F001F', '0x0C1F001E',
+        )
+        self.PropertyAccessor = _PropiedadesComprobante({
+            MAPI + tag: propiedad(mensaje, MAPI + tag) for tag in tags
+        })
+
 
 @contextmanager
 def conectar():
@@ -422,13 +464,69 @@ def smtp_comprobante(mensaje, outlook):
     except Exception:
         pass
     return None
+def elementos_comprobantes(carpeta, token, outlook):
+    """Incluye comprobantes directos y los adjuntos en avisos de lectura."""
+    import tempfile
 
+    for exterior in mensajes(carpeta, token):
+        yield exterior
+
+        clase = str(exterior.MessageClass or '').upper()
+        if clase != 'IPM.NOTE':
+            continue
+
+        # Solo inspeccionar mensajes que aparentan ser avisos de lectura.
+        # El asunto NO confirma nada: se verificará el comprobante interno.
+        asunto = str(exterior.Subject or '').strip().casefold()
+        if not asunto.startswith(('leído:', 'leido:', 'read:')):
+            continue
+
+        adjuntos = exterior.Attachments
+
+        for numero in range(1, adjuntos.Count + 1):
+            adjunto = adjuntos.Item(numero)
+            metodo = propiedad(adjunto, MAPI + '0x37050003')
+
+            if metodo != 5:
+                continue
+
+            temporal = tempfile.mkdtemp(prefix='datasuite_comprobante_')
+            _temporales_comprobantes.add(temporal)
+            try:
+                ruta = Path(temporal) / 'comprobante.msg'
+                interno = None
+                copia = None
+                try:
+                    adjunto.SaveAsFile(str(ruta))
+                    interno = outlook.Session.OpenSharedItem(str(ruta))
+
+                    clase_interna = str(
+                        interno.MessageClass or ''
+                    ).upper()
+
+                    if clase_interna in (
+                        'REPORT.IPM.NOTE.NDR',
+                        'REPORT.IPM.NOTE.IPNRN',
+                        'REPORT.IPM.NOTE.IPNNRN',
+                    ):
+                        copia = _CopiaComprobante(interno, outlook)
+                finally:
+                    if interno is not None:
+                        try:
+                            interno.Close(1)  # Cerrar sin guardar cambios.
+                        finally:
+                            interno = None
+                # El consumidor recibe datos, no el objeto COM abierto.
+                if copia is not None:
+                    yield copia
+            finally:
+                limpiar_temporales_comprobantes()
 
 def comprobantes(carpeta, token, outlook, profundidad=0):
     if profundidad > 20:
         raise RuntimeError('No se pudo revisar toda la bandeja de entrada.')
     lecturas, negativos, avisos = set(), set(), []
-    for mensaje in mensajes(carpeta, token):
+    for mensaje in elementos_comprobantes(carpeta, token, outlook):
         clase = str(mensaje.MessageClass or '').upper()
         if clase not in ('REPORT.IPM.NOTE.NDR', 'REPORT.IPM.NOTE.IPNRN', 'REPORT.IPM.NOTE.IPNNRN'):
             continue
@@ -513,6 +611,34 @@ def registrar_lecturas(token, lecturas):
 def procesar(outlook, cuenta, informe, publicar):
     token = informe['token']
     ahora = time.time()
+    if informe['estado'] == 'revision_requerida':
+        # Recuperación limitada al fallo conocido de NUESTRAS copias temporales.
+        # Otros errores de revisión nunca se reactivan automáticamente.
+        detalle = informe.get('detalle') or ''
+        if not all(texto in detalle for texto in (
+            '[WinError 32]', 'datasuite_comprobante_', 'comprobante.msg'
+        )):
+            return
+        if outlook.Session.Offline:
+            return
+        sincronizar_enviados(cuenta, informe)
+        bandeja = cuenta.DeliveryStore.GetDefaultFolder(6)
+        lecturas, _, avisos = comprobantes(bandeja, token, outlook)
+        for direccion in registrar_lecturas(token, lecturas):
+            publicar(f'{token}: CONFIRMACIÓN RECIBIDA de {direccion}; sus recordatorios cancelados.')
+        if avisos:
+            raise RuntimeError('; '.join(sorted(set(avisos))))
+        if informe.get('enviado') is None or informe.get('cierre') is None:
+            return
+        # No toca activo, proximo, intentos ni las cancelaciones individuales.
+        if ahora >= informe['cierre']:
+            with conectar() as db:
+                db.execute("UPDATE destinatarios SET estado='jornada_finalizada',detalle='No se enviará fuera de jornada ni otro día.' WHERE token=? AND estado='esperando_confirmacion'", (token,))
+            cambiar_informe(token, 'jornada_finalizada', '')
+        else:
+            cambiar_informe(token, 'enviado', '')
+        publicar(token + ': recuperado el bloqueo temporal; comprobantes revisados antes de reanudar.')
+        return  # Nunca enviar recordatorios dentro del ciclo de recuperación.
     if informe['estado'] in ('preparado', 'original_solicitado'):
         if outlook.Session.Offline:
             return
@@ -644,8 +770,11 @@ def iniciar_monitor(publicar):
             try:
                 while True:
                     try:
+                        limpiar_temporales_comprobantes()
                         with conectar() as db:
-                            informes = [dict(r) for r in db.execute("SELECT * FROM informes WHERE estado IN ('preparado','original_solicitado','enviado')")]
+                            informes = [dict(r) for r in db.execute("""SELECT * FROM informes WHERE estado IN ('preparado','original_solicitado','enviado')
+                                OR (estado='revision_requerida' AND detalle LIKE '%[WinError 32]%'
+                                AND detalle LIKE '%datasuite_comprobante_%' AND detalle LIKE '%comprobante.msg%')""")]
                         if informes:
                             outlook = win32com.client.gencache.EnsureDispatch('Outlook.Application', bForDemand=0)
                             cuenta = cuenta_autorizada(outlook)
