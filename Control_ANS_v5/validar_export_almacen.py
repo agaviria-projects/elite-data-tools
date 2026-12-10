@@ -2291,6 +2291,23 @@ def validar_reglas_actividades(df_export_in):
                     ),
                     suministros_faltantes=faltantes_sum_c09,
                 )
+        # NUEVA REGLA: tres suministros incompatibles dentro del pedido.
+        # Revisar el pedido completo, aunque los codigos aparezcan en actividades distintas.
+        suministros_control_triple = {"210954", "210949", "210948"}
+        encontrados_triple = sorted(
+            suministros_control_triple & set(suministros_nuevos["_codigo_cable"])
+        )
+        if len(encontrados_triple) == 3:
+            agregar_alerta_actividad(
+                pedido_nuevo, subzona_nueva, actividad_nueva,
+                "COMBINACION_210954_210949_210948",
+                [], [],
+                "El pedido registra simultaneamente los suministros "
+                "210954, 210949 y 210948. Revisar la combinacion.",
+                suministros_encontrados=encontrados_triple,
+                suministros_no_permitidos=encontrados_triple,
+            )
+
         for base_cable in sorted(bases_cable_25m):
             codigo_cable_a = base_cable + "A"
             if codigo_cable_a not in cantidades_cable.index:
@@ -3537,6 +3554,51 @@ def validar_reglas_actividades(df_export_in):
                         f"{suministro_obligatorio}.",
                         suministros_encontrados=[medidor],
                         suministros_faltantes=[suministro_obligatorio],
+                    )
+
+            # NUEVA REGLA: medidor y suministro correspondiente con cantidad total 1.
+            # La presencia del codigo obligatorio ya se valida arriba; este
+            # bloque agrega cantidades e incompatibilidades sin duplicar faltantes.
+            filas_sum_medidores = grupo.loc[grupo["tipo"].eq("SUM")].copy()
+            filas_sum_medidores["codigo_control"] = filas_sum_medidores["suminis"].where(
+                filas_sum_medidores["suminis"].ne(""),
+                filas_sum_medidores["item_res"],
+            )
+            cantidades_control = (
+                filas_sum_medidores.groupby("codigo_control")["cantidad"]
+                .agg(lambda valores: sum(convertir_numero(v) for v in valores))
+                .to_dict()
+            )
+            reglas_medidor_control = {
+                "200093": ("210954", {"210949", "210948"}),
+                "200092": ("210949", {"210954", "210948"}),
+            }
+            medidores_presentes = set(filas_sum_medidores["codigo_control"])
+            for medidor, (obligatorio, prohibidos) in reglas_medidor_control.items():
+                if medidor not in medidores_presentes:
+                    continue
+                if obligatorio in medidores_presentes:
+                    cantidad_obligatoria = cantidades_control.get(obligatorio, 0)
+                    if cantidad_obligatoria != 1:
+                        agregar_alerta_actividad(
+                            pedido, subzona, actividad,
+                            f"REGLA_AEJDO_{medidor}_{obligatorio}_CANTIDAD",
+                            [], [],
+                            f"Con el medidor {medidor}, el suministro {obligatorio} "
+                            f"debe sumar exactamente 1; cantidad encontrada: "
+                            f"{cantidad_obligatoria:g}.",
+                            suministros_encontrados=[medidor, obligatorio],
+                        )
+                encontrados_prohibidos = sorted(medidores_presentes & prohibidos)
+                if encontrados_prohibidos:
+                    agregar_alerta_actividad(
+                        pedido, subzona, actividad,
+                        f"REGLA_AEJDO_{medidor}_SUMINISTROS_INCOMPATIBLES",
+                        [], [],
+                        f"Con el medidor {medidor} no deben registrarse "
+                        f"los suministros {', '.join(encontrados_prohibidos)}.",
+                        suministros_encontrados=[medidor] + encontrados_prohibidos,
+                        suministros_no_permitidos=encontrados_prohibidos,
                     )
 
         # ====================================================
